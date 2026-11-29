@@ -52,6 +52,7 @@
 #include "rsx_d3d12_pipeline_cache.h"
 #include "rsx_d3d12_null_srv.h"
 #include "rsx_d3d12_srv_batch.h"
+#include "rsx_fp_hash_cache.h"
 _Static_assert(RSX_MAX_TEXTURES == RSX_SRV_BATCH_UNITS, "SRV batch unit count");
 #include "rsx_d3d12_cpu_readback.h"
 #include "spu_coherency.h"
@@ -2489,7 +2490,19 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             const u8* up = vm_base + off;
             for (u32 i = 0; i < usz; i++) { uhash ^= up[i]; uhash *= 16777619u; }
         } else {
-            uhash = rsx_fp_code_hash(vm_base + off, usz);
+            static int cache_enabled = -1;
+            static rsx_fp_hash_cache hash_cache;
+            if (cache_enabled < 0) {
+                const char* e = getenv("PS3_RSX_FP_HASH_CACHE");
+                cache_enabled = e && !strcmp(e, "1");
+            }
+            if (cache_enabled) {
+                int hit;
+                uhash = rsx_fp_hash_cached(&hash_cache, vm_base + off, usz, &hit);
+                static int observed;
+                if (hit && PS3_LOG_FIRST(observed, 1))
+                    fprintf(stderr, "[rsx] FP hash cache hit; all instruction bytes compared\n");
+            } else uhash = rsx_fp_code_hash(vm_base + off, usz);
         }
     }
 
