@@ -55,6 +55,7 @@
 _Static_assert(RSX_MAX_TEXTURES == RSX_SRV_BATCH_UNITS, "SRV batch unit count");
 #include "rsx_d3d12_cpu_readback.h"
 #include "spu_coherency.h"
+#include "rsx_d3d12_timeline.h"
 #define D3DCompile rsx_d3d12_compile_cached
 
 /* Link libraries */
@@ -4740,6 +4741,9 @@ static void d3d12_print_stats(void)
 
 static void render_frame(void)
 {
+    extern unsigned cellGcm_flip_request_count(void);
+    rsx_dt_row* dt=rsx_dt_begin(s_d3d.frame_count,cellGcm_flip_request_count(),s_d3d.draw_count,s_present_this_frame);
+    const double dt_tex=s_perf_tex,dt_srv=s_perf_srv,dt_pso=s_perf_pso;
     double _rf0 = perf_on() ? perf_now() : 0.0;
     u32 fi = s_d3d.frame_index;
 
@@ -4750,6 +4754,7 @@ static void render_frame(void)
      * polygons). These workloads are a few draws/frame, so full serialisation
      * costs little. */
     wait_for_gpu();
+    if(dt)dt->head=rsx_dt_now();
     rdoc_frame_begin(s_d3d.draw_count);
 
     /* Compile the real vertex program once its microcode is captured, and keep
@@ -5292,6 +5297,7 @@ static void render_frame(void)
     D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle;
     s_d3d.dsv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.dsv_heap, &dsv_handle);
 
+    if(dt)dt->prep=rsx_dt_now();
     if (perf_on()) s_perf_pre += perf_now() - _pre0;
     /* Set render target + depth */
     s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_handle, FALSE, &dsv_handle);
@@ -5850,6 +5856,10 @@ static void render_frame(void)
         }
     }
 
+    if(dt) {
+        dt->record=rsx_dt_now();dt->texture=s_perf_tex-dt_tex;
+        dt->descriptors=s_perf_srv-dt_srv;dt->pso=s_perf_pso-dt_pso;
+    }
     if (perf_on()) s_perf_rf += perf_now() - _rf0;
     /* MEMPEEK=<hex addr>:<n>: n big-endian floats at a guest address each frame,
      * with a min/max so a buffer of constants is distinguishable from real data. */
@@ -6096,10 +6106,12 @@ skip_dump_consider: ;
         s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &barrier);
     }
 
+    if(dt)dt->execute0=rsx_dt_now();
     /* Close and execute */
     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
+    if(dt)dt->execute1=rsx_dt_now();
 
     /* D3D12_IQ=1: drain the debug layer's message queue after submitting the
      * frame. The legacy (is_vp=0) DrawInstanced path silently produced ZERO
@@ -6258,15 +6270,18 @@ skip_dump_consider: ;
     /* Present, on the vblank unless D3D12_VSYNC=0: that one is for measuring a
      * title past the display's rate. Skipped for an offscreen-only batch. */
     if (s_present_this_frame) {
+        if(dt)dt->present0=rsx_dt_now();
         if (!d3d12_vsync_off())
             s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
         else
             s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 0,
                                               s_d3d.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
     }
+    if(dt && s_present_this_frame)dt->present1=rsx_dt_now();
     rdoc_frame_end();
 
     move_to_next_frame();
+    if(dt)dt->end=rsx_dt_now();
 
     s_d3d.frame_count++;
 
