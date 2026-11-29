@@ -4079,8 +4079,11 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
 
 static rsx_srv_batch_cache s_srv_batch_cache;
 static D3D12_CPU_DESCRIPTOR_HANDLE s_srv_batch_handles[RSX_MAX_TEXTURES];
+static D3D12_CPU_DESCRIPTOR_HANDLE s_srv_batch_destinations[RSX_MAX_TEXTURES];
+static D3D12_CPU_DESCRIPTOR_HANDLE s_srv_batch_dest_base;
 static int s_srv_batch_active;
-static unsigned s_srv_batch_writes;
+static int s_srv_batch_mode, s_srv_batch_null_disabled;
+static unsigned s_srv_batch_writes, s_srv_batch_copies;
 static void srv_write_at(D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12Resource* res,
                          DXGI_FORMAT fmt, UINT mapping, int cube);
 
@@ -4089,7 +4092,9 @@ static int srv_batch_prepare(void)
     static int enabled=-1;
     if (enabled<0) {
         const char* mode=getenv("PS3_RSX_SRV_COPY_BATCH");
-        enabled=mode && strcmp(mode,"1")==0;
+        s_srv_batch_mode=mode && !strcmp(mode,"2") ? 2 : mode && !strcmp(mode,"1") ? 1 : 0;
+        s_srv_batch_null_disabled=getenv("RSX_D3D12_NULL_SRV_CACHE_DISABLE")!=NULL;
+        enabled=s_srv_batch_mode!=0;
     }
     if (!enabled || !s_d3d.srv_heap)return 0;
     if (!s_d3d.srv_source_tried) {
@@ -4106,6 +4111,7 @@ static int srv_batch_prepare(void)
         else fprintf(stderr,"[D3D12] SRV source heap unavailable; using original writes (0x%08lX)\n",hr);
     }
     if (!s_d3d.srv_source_heap)return 0;
+    s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap,&s_srv_batch_dest_base);
     rsx_srv_batch_begin(&s_srv_batch_cache);
     return 1;
 }
@@ -4113,6 +4119,15 @@ static int srv_batch_prepare(void)
 static void srv_batch_stage(u32 heap_slot,ID3D12Resource* res,DXGI_FORMAT fmt,
                             UINT mapping,int cube,int stable)
 {
+    ++s_srv_batch_writes;
+    /* Mode 2 composes source batching with the existing destination null cache.
+     * Every real write invalidates the remembered null before it is copied. */
+    if (s_srv_batch_mode==2 && !s_srv_batch_null_disabled &&
+        rsx_d3d12_null_srv_reuse(&s_d3d.null_srv[heap_slot],res!=NULL,(u32)fmt,mapping,cube)) {
+        static int reported;
+        if (!reported) { reported=1;fprintf(stderr,"[D3D12] batch reused an unchanged null destination\n"); }
+        return;
+    }
     const u32 relative=heap_slot-DRAW_SRV_BASE;
     const unsigned unit=relative%RSX_MAX_TEXTURES;
     const u32 draw=relative/RSX_MAX_TEXTURES;
@@ -4122,8 +4137,10 @@ static void srv_batch_stage(u32 heap_slot,ID3D12Resource* res,DXGI_FORMAT fmt,
     D3D12_CPU_DESCRIPTOR_HANDLE source=s_d3d.srv_source_base;
     source.ptr+=(SIZE_T)slot*s_d3d.srv_inc;
     if (create)srv_write_at(source,res,fmt,mapping,cube);
-    s_srv_batch_handles[unit]=source;
-    ++s_srv_batch_writes;
+    const unsigned copy=s_srv_batch_copies++;
+    s_srv_batch_handles[copy]=source;
+    s_srv_batch_destinations[copy]=s_srv_batch_dest_base;
+    s_srv_batch_destinations[copy].ptr+=(SIZE_T)heap_slot*s_d3d.srv_inc;
 }
 
 static void srv_batch_finish(u32 draw)
@@ -4135,17 +4152,20 @@ static void srv_batch_finish(u32 draw)
         fprintf(stderr,"[D3D12] incomplete SRV table (%u)\n",s_srv_batch_writes);
         abort();
     }
-    const u32 first=DRAW_SRV_BASE+draw*RSX_MAX_TEXTURES;
-    D3D12_CPU_DESCRIPTOR_HANDLE dest;
-    s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap,&dest);
-    dest.ptr+=(SIZE_T)first*s_d3d.srv_inc;
-    const UINT count=RSX_MAX_TEXTURES;
-    s_d3d.device->lpVtbl->CopyDescriptors(s_d3d.device,1,&dest,&count,
-        RSX_MAX_TEXTURES,s_srv_batch_handles,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    /* Direct descriptor copies also invalidate the old per-destination null state. */
-    memset(&s_d3d.null_srv[first],0,RSX_MAX_TEXTURES*sizeof(s_d3d.null_srv[0]));
+    if (!s_srv_batch_copies)return;
+    const UINT count=s_srv_batch_copies;
+    if (s_srv_batch_mode==2)
+        s_d3d.device->lpVtbl->CopyDescriptors(s_d3d.device,count,s_srv_batch_destinations,NULL,
+            count,s_srv_batch_handles,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    else
+        s_d3d.device->lpVtbl->CopyDescriptors(s_d3d.device,1,s_srv_batch_destinations,&count,
+            count,s_srv_batch_handles,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (s_srv_batch_mode!=2 || s_srv_batch_null_disabled) {
+        const u32 first=DRAW_SRV_BASE+draw*RSX_MAX_TEXTURES;
+        memset(&s_d3d.null_srv[first],0,RSX_MAX_TEXTURES*sizeof(s_d3d.null_srv[0]));
+    }
     static int reported;
-    if (!reported) { reported=1;fprintf(stderr,"[D3D12] batched SRV copy executed (16 views per draw)\n"); }
+    if (!reported) { reported=1;fprintf(stderr,"[D3D12] batched SRV copy executed (mode %d)\n",s_srv_batch_mode); }
 }
 
 /* Write a texture SRV (or a null SRV when res == NULL) at an absolute SRV
@@ -5124,7 +5144,7 @@ static void render_frame(void)
         /* Fill this draw's t0-t3 SRV window (DRAW_SRV_BASE + d*4): each unit
          * resolves to an offscreen RT (sampled directly), an uploaded guest
          * texture, or a null SRV. */
-        s_srv_batch_active=batch_srvs;s_srv_batch_writes=0;
+        s_srv_batch_active=batch_srvs;s_srv_batch_writes=s_srv_batch_copies=0;
         double _sv0 = perf_on() ? perf_now() : 0.0;
         for (int _u = 0; _u < RSX_MAX_TEXTURES; _u++) {
             u32 wslot = DRAW_SRV_BASE + _d * RSX_MAX_TEXTURES + (u32)_u;

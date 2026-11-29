@@ -25,3 +25,11 @@ with tempfile.TemporaryDirectory(prefix='srv-batch-') as tmp:
   p=subprocess.run([str(binary)],cwd=directory,capture_output=True,text=True,timeout=30)
   print(name,p.stdout.strip(),p.stderr.strip(),flush=True)
   if (p.returncode==0)!=(change is None):raise RuntimeError('Unexpected control result: '+name)
+
+if os.name=='nt':
+ with tempfile.TemporaryDirectory(prefix='srv-batch-gpu-') as tmp:
+  directory=Path(tmp);binary=directory/'test.exe'
+  subprocess.run([os.environ.get('CC','clang-cl'),'/nologo','/W4','/EHsc',
+   '/I'+str(root/'libs/video'),str(root/'libs/video/tests/test_d3d12_srv_batch_gpu.cpp'),
+   '/Fe:'+str(binary)],cwd=directory,env=environ(),check=True)
+  subprocess.run([str(binary)],cwd=directory,check=True,timeout=60)
