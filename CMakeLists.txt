@@ -593,6 +593,10 @@ if(PS3RECOMP_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")
     add_test(NAME rsx_present_policy COMMAND test_rsx_present_policy)
 
+    add_executable(test_d3d12_srv_batch libs/video/tests/test_d3d12_srv_batch.c)
+    target_include_directories(test_d3d12_srv_batch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")
+    add_test(NAME d3d12_srv_batch COMMAND test_d3d12_srv_batch)
+
     add_executable(test_rsx_gpu_wait tests/test_rsx_gpu_wait.c)
     target_include_directories(test_rsx_gpu_wait PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")
@@ -642,6 +646,8 @@ if(PS3RECOMP_BUILD_TESTS)
 
     find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME d3d12_srv_batch_controls
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_d3d12_srv_batch.py")
         add_test(NAME ppu_hle_toc
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_hle_toc.py")

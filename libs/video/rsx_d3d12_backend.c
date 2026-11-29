@@ -51,6 +51,8 @@
 #include "rsx_d3d12_shader_cache.h"
 #include "rsx_d3d12_pipeline_cache.h"
 #include "rsx_d3d12_null_srv.h"
+#include "rsx_d3d12_srv_batch.h"
+_Static_assert(RSX_MAX_TEXTURES == RSX_SRV_BATCH_UNITS, "SRV batch unit count");
 #include "rsx_d3d12_cpu_readback.h"
 #include "spu_coherency.h"
 #define D3DCompile rsx_d3d12_compile_cached
@@ -337,6 +339,9 @@ typedef struct {
      * coverage texture uploaded as R8_UNORM and sampled in the pixel shader. */
     ID3D12PipelineState*  pipeline_state_tex;   /* triangle + texture + blend */
     ID3D12DescriptorHeap* srv_heap;             /* shader-visible, 1 SRV slot  */
+    ID3D12DescriptorHeap* srv_source_heap;      /* non-shader-visible CPU sources */
+    D3D12_CPU_DESCRIPTOR_HANDLE srv_source_base;
+    int srv_source_tried;
     ID3D12Resource*       tex_resource;         /* current atlas texture       */
     ID3D12Resource*       tex_upload;           /* staging buffer for uploads  */
     u32                   tex_w, tex_h;         /* dims of tex_resource         */
@@ -4072,17 +4077,98 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
     return rh;
 }
 
+static rsx_srv_batch_cache s_srv_batch_cache;
+static D3D12_CPU_DESCRIPTOR_HANDLE s_srv_batch_handles[RSX_MAX_TEXTURES];
+static int s_srv_batch_active;
+static unsigned s_srv_batch_writes;
+static void srv_write_at(D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12Resource* res,
+                         DXGI_FORMAT fmt, UINT mapping, int cube);
+
+static int srv_batch_prepare(void)
+{
+    static int enabled=-1;
+    if (enabled<0) {
+        const char* mode=getenv("PS3_RSX_SRV_COPY_BATCH");
+        enabled=mode && strcmp(mode,"1")==0;
+    }
+    if (!enabled || !s_d3d.srv_heap)return 0;
+    if (!s_d3d.srv_source_tried) {
+        s_d3d.srv_source_tried=1;
+        D3D12_DESCRIPTOR_HEAP_DESC desc={0};
+        desc.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        desc.NumDescriptors=RSX_SRV_BATCH_SOURCES;
+        desc.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        HRESULT hr=s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device,&desc,
+            &IID_ID3D12DescriptorHeap,(void**)&s_d3d.srv_source_heap);
+        if (SUCCEEDED(hr) && s_d3d.srv_source_heap)
+            s_d3d.srv_source_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(
+                s_d3d.srv_source_heap,&s_d3d.srv_source_base);
+        else fprintf(stderr,"[D3D12] SRV source heap unavailable; using original writes (0x%08lX)\n",hr);
+    }
+    if (!s_d3d.srv_source_heap)return 0;
+    rsx_srv_batch_begin(&s_srv_batch_cache);
+    return 1;
+}
+
+static void srv_batch_stage(u32 heap_slot,ID3D12Resource* res,DXGI_FORMAT fmt,
+                            UINT mapping,int cube,int stable)
+{
+    const u32 relative=heap_slot-DRAW_SRV_BASE;
+    const unsigned unit=relative%RSX_MAX_TEXTURES;
+    const u32 draw=relative/RSX_MAX_TEXTURES;
+    const rsx_srv_batch_view view={(uintptr_t)res,(uint32_t)fmt,mapping,(uint32_t)cube};
+    int create;
+    const unsigned slot=rsx_srv_batch_select(&s_srv_batch_cache,view,unit,draw,stable,&create);
+    D3D12_CPU_DESCRIPTOR_HANDLE source=s_d3d.srv_source_base;
+    source.ptr+=(SIZE_T)slot*s_d3d.srv_inc;
+    if (create)srv_write_at(source,res,fmt,mapping,cube);
+    s_srv_batch_handles[unit]=source;
+    ++s_srv_batch_writes;
+}
+
+static void srv_batch_finish(u32 draw)
+{
+    if (!s_srv_batch_active)return;
+    s_srv_batch_active=0;
+    /* All resolution paths above must produce exactly one view for each unit. */
+    if (s_srv_batch_writes!=RSX_MAX_TEXTURES) {
+        fprintf(stderr,"[D3D12] incomplete SRV table (%u)\n",s_srv_batch_writes);
+        abort();
+    }
+    const u32 first=DRAW_SRV_BASE+draw*RSX_MAX_TEXTURES;
+    D3D12_CPU_DESCRIPTOR_HANDLE dest;
+    s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap,&dest);
+    dest.ptr+=(SIZE_T)first*s_d3d.srv_inc;
+    const UINT count=RSX_MAX_TEXTURES;
+    s_d3d.device->lpVtbl->CopyDescriptors(s_d3d.device,1,&dest,&count,
+        RSX_MAX_TEXTURES,s_srv_batch_handles,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    /* Direct descriptor copies also invalidate the old per-destination null state. */
+    memset(&s_d3d.null_srv[first],0,RSX_MAX_TEXTURES*sizeof(s_d3d.null_srv[0]));
+    static int reported;
+    if (!reported) { reported=1;fprintf(stderr,"[D3D12] batched SRV copy executed (16 views per draw)\n"); }
+}
+
 /* Write a texture SRV (or a null SRV when res == NULL) at an absolute SRV
  * heap slot. Used to fill per-draw t0-t3 descriptor windows. */
 static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
                          UINT mapping, int cube)
 {
-    /* Only this function writes the per-draw window. Non-null writes invalidate
+    if (s_srv_batch_active) { srv_batch_stage(heap_slot,res,fmt,mapping,cube,res==NULL); return; }
+    /* Direct writes to the per-draw window. Non-null writes invalidate
      * the remembered null view; resource identity/lifetime is never assumed. */
     static int no_null_cache=-1;
     if(no_null_cache<0)no_null_cache=getenv("RSX_D3D12_NULL_SRV_CACHE_DISABLE")?1:0;
     if(!no_null_cache && heap_slot>=DRAW_SRV_BASE && heap_slot<SRV_HEAP_SIZE &&
        rsx_d3d12_null_srv_reuse(&s_d3d.null_srv[heap_slot],res!=NULL,(u32)fmt,mapping,cube))return;
+    D3D12_CPU_DESCRIPTOR_HANDLE dest;
+    s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap,&dest);
+    dest.ptr+=(SIZE_T)heap_slot*s_d3d.srv_inc;
+    srv_write_at(dest,res,fmt,mapping,cube);
+}
+
+static void srv_write_at(D3D12_CPU_DESCRIPTOR_HANDLE dest, ID3D12Resource* res,
+                         DXGI_FORMAT fmt, UINT mapping, int cube)
+{
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
     sv.Format = fmt;
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -4094,10 +4180,14 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
         sv.TextureCube.MostDetailedMip = 0;
         sv.TextureCube.ResourceMinLODClamp = 0.0f;
     }
-    D3D12_CPU_DESCRIPTOR_HANDLE h;
-    s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &h);
-    h.ptr += (u64)heap_slot * s_d3d.srv_inc;
-    s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, res, &sv, h);
+    s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, res, &sv, dest);
+}
+
+/* vp_upload_tex_slot pins this resource until the render batch is complete. */
+static void srv_write_guest_ex(u32 slot,ID3D12Resource* res,DXGI_FORMAT fmt,UINT mapping,int cube)
+{
+    if (s_srv_batch_active)srv_batch_stage(slot,res,fmt,mapping,cube,1);
+    else srv_write_ex(slot,res,fmt,mapping,cube);
 }
 
 static void srv_write(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt, UINT mapping)
@@ -4950,6 +5040,7 @@ static void render_frame(void)
      * A texture whose offset matches an offscreen RT samples the RT directly
      * (tex_slot 1000+idx) -- no guest-memory upload. */
     double _pre0 = perf_on() ? perf_now() : 0.0;
+    const int batch_srvs=srv_batch_prepare();
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
@@ -5033,6 +5124,7 @@ static void render_frame(void)
         /* Fill this draw's t0-t3 SRV window (DRAW_SRV_BASE + d*4): each unit
          * resolves to an offscreen RT (sampled directly), an uploaded guest
          * texture, or a null SRV. */
+        s_srv_batch_active=batch_srvs;s_srv_batch_writes=0;
         double _sv0 = perf_on() ? perf_now() : 0.0;
         for (int _u = 0; _u < RSX_MAX_TEXTURES; _u++) {
             u32 wslot = DRAW_SRV_BASE + _d * RSX_MAX_TEXTURES + (u32)_u;
@@ -5129,7 +5221,7 @@ static void render_frame(void)
                             (_bf == 0x87) ? DXGI_FORMAT_BC2_UNORM :
                             (_bf == 0x88) ? DXGI_FORMAT_BC3_UNORM :
                                             DXGI_FORMAT_R8_UNORM;
-                        srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf,
+                        srv_write_guest_ex(wslot, s_d3d.vp_tex[ts].res, sf,
                                   (_bf == 0x81) ? 0x1000
                                                 : rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf),
                                   _cube);
@@ -5149,6 +5241,7 @@ static void render_frame(void)
             srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         }
+        srv_batch_finish(_d);
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
         double _ps0 = perf_on() ? perf_now() : 0.0;
         dr->fp_sampled_units = dr->textured ? 1u : 0u;
@@ -6192,6 +6285,12 @@ static int d3d12_init(void* ud, u32 width, u32 height)
 
 static void d3d12_shutdown(void* ud)
 {
+    s_srv_batch_active=0;
+    if (s_d3d.srv_source_heap) {
+        s_d3d.srv_source_heap->lpVtbl->Release(s_d3d.srv_source_heap);
+        s_d3d.srv_source_heap=NULL;
+    }
+    s_d3d.srv_source_tried=0;
     rsx_dxbc_clear();
     (void)ud;
     printf("[D3D12] Backend shutdown\n");
