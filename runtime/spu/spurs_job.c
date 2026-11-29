@@ -38,6 +38,7 @@
 #include "spu_coherency.h"
 #include "spu_workload.h"
 #include "spu_context.h"
+#include "spurs_job_snapshot.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -144,6 +145,38 @@ const uint8_t* spurs_job_ls_for_handle(uint32_t handle)
 #else
 #  define SPURS_JOB_TLS __thread
 #endif
+static SPURS_JOB_TLS uint32_t s_job_ls_scope;
+static int spurs_snapshot_enabled(void)
+{
+    static SPURS_JOB_TLS int enabled = -1;
+    if (enabled < 0) {
+        const char* value = getenv("SPURS_JOB_LS_BORROW");
+        enabled = value && strcmp(value, "1") == 0;
+    }
+    return enabled;
+}
+/* The scope is thread-local and restored after nested chains. Off keeps the
+ * original global handle and retained-copy behavior for baseline comparisons. */
+uint32_t spurs_job_ls_scope_enter(uint32_t handle)
+{
+    const uint32_t previous = s_job_ls_scope;
+    if (spurs_snapshot_enabled()) s_job_ls_scope = handle;
+    else g_spurs_job_ls_handle = handle;
+    return previous;
+}
+void spurs_job_ls_scope_leave(uint32_t previous)
+{
+    s_job_ls_scope = previous;
+}
+int spurs_job_read_ls(uint32_t handle, uint32_t offset, uint32_t size, uint64_t* value)
+{
+    if (spurs_snapshot_enabled()) return spurs_snapshot_read(handle, offset, size, value);
+    const uint8_t* ls = spurs_job_ls_for_handle(handle);
+    if (!ls || !value || offset > SPU_LS_SIZE || size > SPU_LS_SIZE - offset) return 0;
+    *value = 0;
+    for (uint32_t k = 0; k < size && k < 8; ++k) *value = (*value << 8) | ls[offset + k];
+    return 1;
+}
 SPURS_JOB_TLS uint32_t g_spurs_job_mbox, g_spurs_job_mbox_intr;
 /* The command this job ran, read from its own command block. Only a query
  * expects an answer back through the completion event. */
@@ -186,10 +219,14 @@ int spu_run_spurs_job_owned(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* Stage directly into the context's zero-initialized local store. */
-    spu_context ctx;
-    spu_context_init(&ctx, 0);
-    ctx.spurs_ea = spurs_ea;
-    uint8_t* ls = ctx.ls;
+    spu_context stack_ctx;
+    const int snapshot_on = spurs_snapshot_enabled();
+    const uint32_t snapshot_handle = s_job_ls_scope;
+    spu_context* ctx = snapshot_on ? spurs_snapshot_borrow(&stack_ctx) : &stack_ctx;
+    const int borrowed = ctx != &stack_ctx;
+    spu_context_init(ctx, 0);
+    ctx->spurs_ea = spurs_ea;
+    uint8_t* ls = ctx->ls;
 
     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
     memcpy(ls, vm_base + ea_bin, size_bin);
@@ -372,7 +409,7 @@ int spu_run_spurs_job_owned(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* ---- enter the job -------------------------------------------------- */
-    ctx.image_id = image_id;
+    ctx->image_id = image_id;
     /* SPU stack grows down. A function saves its link register in its
      * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
      * above $sp. The cache buffers start right at stack_top: with $sp at
@@ -382,22 +419,22 @@ int spu_run_spurs_job_owned(spu_lifted_entry_fn entry, int image_id,
      * stack. */
     uint32_t sp = (stack_top - 32u) & ~15u;
     uint32_t stk_base = s_ls + size_scr;
-    ctx.gpr[1]._u32[0] = sp;
+    ctx->gpr[1]._u32[0] = sp;
     /* SPU ABI: word 1 of $sp holds available stack bytes for -mstack-check
      * guards (ai $sp,$sp,-N; xswd $t,$sp; heqi $t,-1). Leaving it 0 causes
      * jobs compiled with stack checks to HALT-ASSERT on their first frame. */
-    ctx.gpr[1]._u32[1] = (sp > stk_base) ? (sp - stk_base) : 0u;
+    ctx->gpr[1]._u32[1] = (sp > stk_base) ? (sp - stk_base) : 0u;
     /* Link register: where the job returns when it is done. The job manager
      * would pass an address inside itself; 0 makes the job re-enter its own
      * entry at LS 0 and run a bogus second lap. */
-    ctx.gpr[0]._u32[0] = 0x3FF00u;                   /* SPU_JOB_RETURN_LS */
-    ctx.gpr[3]._u32[0] = ctx_ls;                     /* CellSpursJobContext2* */
-    ctx.gpr[4]._u32[0] = desc_ls;                    /* CellSpursJob256*      */
+    ctx->gpr[0]._u32[0] = 0x3FF00u;                   /* SPU_JOB_RETURN_LS */
+    ctx->gpr[3]._u32[0] = ctx_ls;                     /* CellSpursJobContext2* */
+    ctx->gpr[4]._u32[0] = desc_ls;                    /* CellSpursJob256*      */
 
     { static int _n = 0;
       if (PS3_LOG_FIRST(_n, 4))
           fprintf(stderr, "[spurs-job] ENTER r3=%08X r4=%08X r1=%08X entry-fn image=%d\n",
-                  ctx.gpr[3]._u32[0], ctx.gpr[4]._u32[0], ctx.gpr[1]._u32[0],
+                  ctx->gpr[3]._u32[0], ctx->gpr[4]._u32[0], ctx->gpr[1]._u32[0],
                   image_id); }
     /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
      * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
@@ -405,7 +442,7 @@ int spu_run_spurs_job_owned(spu_lifted_entry_fn entry, int image_id,
      * and trips its parameter guard, which HALTS -- ending the run. So the
      * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
      * noise, not a failure: the job's real work finished before the jump. */
-    spu_run_with_halt(entry, &ctx);
+    spu_run_with_halt(entry, ctx);
 
     /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
      * the SPU printf service, NOT query results -- value 0x83C0 from the sound
@@ -413,29 +450,34 @@ int spu_run_spurs_job_owned(spu_lifted_entry_fn entry, int image_id,
      * comment here claimed they carried the title's bus counts; they do not,
      * and feeding them into the completion event turned 0x40000000 into a 1 GB
      * allocation request. Kept because the printf service needs them. */
-    memcpy(s_job_ls, ctx.ls, SPU_LS_SIZE);   /* keep the store readable */
+    if (snapshot_on) {
+        spurs_snapshot_publish(ctx, borrowed, snapshot_handle);
+        static int observed;
+        if (borrowed && PS3_LOG_FIRST(observed, 1))
+            fprintf(stderr, "[spurs-job] borrowed LS snapshot published; original zero-init and execution retained\n");
+    } else memcpy(s_job_ls, ctx->ls, SPU_LS_SIZE);
     /* TEMP SPURS_JOB_LSWORD=<img>:<lsa>: after a job of that image, print the
      * LS word at lsa and every other LS offset holding the same value. */
     { static int img = -2; static uint32_t lsa; static int n = 0;
       if (img == -2) { const char* e = ps3_env_once("SPURS_JOB_LSWORD"); img = -1;
           if (e) { img = atoi(e); const char* c = strchr(e, ':'); lsa = c ? (uint32_t)strtoul(c + 1, 0, 16) : 0; } }
       if (img == image_id && n++ < 3) {
-          const uint8_t* q = ctx.ls + (lsa & 0x3FFFC);
+          const uint8_t* q = ctx->ls + (lsa & 0x3FFFC);
           uint32_t v = ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3];
           fprintf(stderr, "[lsword] img=%d job=0x%08X LS[0x%05X]=0x%08X io=0x%05X also at:", image_id, job_ea, lsa, v, io_ls);
           for (uint32_t o = 0; o + 4 <= SPU_LS_SIZE; o += 4) {
-              const uint8_t* p = ctx.ls + o;
+              const uint8_t* p = ctx->ls + o;
               if (o != (lsa & 0x3FFFC) && ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]) == v)
                   fprintf(stderr, " 0x%05X", o);
           }
           fprintf(stderr, "\n");
       } }
-    s_job_ls_valid = 1;
+    if (!snapshot_on) s_job_ls_valid = 1;
 
-    g_spurs_job_mbox      = spu_channel_has_data(&ctx.ch_out_mbox)
-                          ? ctx.ch_out_mbox.value : 0;
-    g_spurs_job_mbox_intr = spu_channel_has_data(&ctx.ch_out_intr_mbox)
-                          ? ctx.ch_out_intr_mbox.value : 0;
+    g_spurs_job_mbox      = spu_channel_has_data(&ctx->ch_out_mbox)
+                          ? ctx->ch_out_mbox.value : 0;
+    g_spurs_job_mbox_intr = spu_channel_has_data(&ctx->ch_out_intr_mbox)
+                          ? ctx->ch_out_intr_mbox.value : 0;
     g_spurs_job_mbox_valid = g_spurs_job_mbox || g_spurs_job_mbox_intr;
     { uint32_t _cb = g32(job_ea + 0x4C);
       g_spurs_job_cmd = _cb ? (g32(_cb) >> 16) : 0; }
@@ -447,7 +489,7 @@ int spu_run_spurs_job_owned(spu_lifted_entry_fn entry, int image_id,
 
     if (ps3_env_once("SPURS_JOB_DUMP")) {
         fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
-                job_ea, ctx.status, ctx.stop_code, ctx.pc);
+                job_ea, ctx->status, ctx->stop_code, ctx->pc);
         /* Post-run view of the same command block: the game polls result/status
          * fields the job writes back -- a before/after diff shows whether the
          * handler delivered its completion or the PPU waits on stale state. */
@@ -462,8 +504,9 @@ int spu_run_spurs_job_owned(spu_lifted_entry_fn entry, int image_id,
         fflush(stderr);
     }
 
-    spu_mfc_release(&ctx);
-    spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
-    { extern void spu_mfc_release(spu_context*); spu_mfc_release(&ctx); }
+    spu_mfc_release(ctx);
+    spu_coh_unregister(ctx);   /* stack local: out of the reserver set */
+    { extern void spu_mfc_release(spu_context*); spu_mfc_release(ctx); }
+    if (borrowed) spurs_snapshot_release();
     return 0;
 }

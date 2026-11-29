@@ -3281,9 +3281,12 @@ static void jc_execute(int slot)
         u32 ext = (u32)(cmd & 127);
 
         if (cmd != 0 && op == 0) {                    /* JOB */
-            { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = jc_ea; }
+            extern u32 spurs_job_ls_scope_enter(u32);
+            extern void spurs_job_ls_scope_leave(u32);
+            const u32 prior_ls_scope = spurs_job_ls_scope_enter(jc_ea);
             int idx = jobs++;
             jc_run_one_job((u32)(cmd & ~7ull), idx, size_desc, s_jobchains[slot].spurs_ea);
+            spurs_job_ls_scope_leave(prior_ls_scope);
             idle = 0;                    /* real work: the chain is healthy */
             /* Signal per JOB, not per lap. The application waits once for each
              * unit of work it queued -- this title notified the guard 7 times

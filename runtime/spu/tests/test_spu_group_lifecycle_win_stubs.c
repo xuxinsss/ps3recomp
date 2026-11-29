@@ -41,7 +41,7 @@ long long spu_raw_note_image() { return 0; }
 long long spu_register_ppu_fallback() { return 0; }
 long long spu_registry_fallback() { return 0; }
 long long spu_run_with_halt() { return 0; }
-long long spurs_job_ls_for_handle() { return 0; }
+long long spurs_job_read_ls() { return 0; }
 long long sys_cond_init() { return 0; }
 long long sys_event_init() { return 0; }
 long long sys_event_queue_push_by_id() { return 0; }

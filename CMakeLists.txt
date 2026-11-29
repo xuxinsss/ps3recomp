@@ -648,6 +648,8 @@ if(PS3RECOMP_BUILD_TESTS)
     if(Python3_Interpreter_FOUND)
         add_test(NAME d3d12_srv_batch_controls
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_d3d12_srv_batch.py")
+        add_test(NAME spurs_job_snapshot_controls
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spurs_job_snapshot.py")
         add_test(NAME ppu_hle_toc
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_hle_toc.py")
